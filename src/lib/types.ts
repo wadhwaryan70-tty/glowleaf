@@ -46,6 +46,11 @@ export interface EmailMessage {
   subject: string;
   body: string;
   inviteId?: string;
+  /** Real-email delivery: SIMULATED (no mailbox / reserved test domain), SENT or FAILED. */
+  delivery?: 'PENDING' | 'SENT' | 'SIMULATED' | 'FAILED';
+  deliveryError?: string;
+  /** RFC Message-ID, used to thread replies in the creator's mail client. */
+  providerMessageId?: string;
   kind?:
     | 'INITIAL_OUTREACH'
     | 'CONFIRMATION'
@@ -66,6 +71,17 @@ export interface AiClassification {
   outOfScopeDetails: string | null;
   reasoning: string;
   source?: 'llm' | 'rules';
+  /** Policy answers the agent looked up to address the creator's questions. */
+  policyNotes?: string[];
+}
+
+export type AgentPhase = 'OBSERVE' | 'RESEARCH' | 'JUDGE' | 'DECIDE' | 'ACT' | 'CHECK' | 'SCHEDULE' | 'CONCLUDE';
+
+export interface AgentStep {
+  ts: string;
+  inviteId: string | null;
+  phase: AgentPhase;
+  text: string;
 }
 
 export interface InvitationState {
@@ -102,6 +118,10 @@ export interface CampaignState {
   outbox: EmailMessage[];
   summarySent: boolean;
   summaryText: string;
+  /** Inbound email Message-IDs already processed (dedupe across inbox syncs). */
+  processedInbound?: string[];
+  /** Chronological trace of what the agent observed, decided and did. */
+  agentLog?: AgentStep[];
 }
 
 export type EventType = 'REPLY' | 'TIMEOUT' | 'MANAGER_RESOLVE';

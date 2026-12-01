@@ -65,7 +65,7 @@ const officialBuf = () =>
     ],
   );
 
-beforeEach(() => resetStore());
+beforeEach(async () => { await resetStore(); });
 
 // ---------------------------------------------------------------- 1. Valid upload
 
@@ -401,7 +401,7 @@ describe('exception flows', () => {
   });
 
   it('no campaign loaded → 404', async () => {
-    resetStore();
+    await resetStore();
     expect((await timeout('INV-001')).status).toBe(404);
   });
 });
@@ -451,7 +451,7 @@ describe('consolidated summary', () => {
 
   it('cold instance: event with an echoed campaign still processes', async () => {
     const { json } = await upload(officialBuf());
-    resetStore();
+    await resetStore();
     const r = await event({ type: 'REPLY', inviteId: 'INV-001', message: 'Yes, ₹10000 works', campaign: json.campaign });
     expect(r.status).toBe(200);
     expect(r.json.status).toBe('CONFIRMED');

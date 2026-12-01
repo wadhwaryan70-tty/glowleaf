@@ -3,6 +3,7 @@ import { ingestWorkbook } from '@/lib/engine';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+export const maxDuration = 60;
 
 function rowsToSheet(rows: unknown): XLSX.WorkSheet | null {
   if (!Array.isArray(rows)) return null;
@@ -69,7 +70,7 @@ export async function POST(req: Request) {
     if (error) {
       return Response.json({ ok: false, valid: false, errors: [error], emailsSent: 0, outbox: [] }, { status: 400 });
     }
-    const r = ingestWorkbook(buffer, fileName);
+    const r = await ingestWorkbook(buffer, fileName);
     if (!r.ok || !r.campaign) {
       return Response.json(
         { ok: false, valid: false, errors: r.errors, emailsSent: 0, outbox: [], message: '0 emails sent.' },

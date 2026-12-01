@@ -9,8 +9,8 @@ const ACTORS = [
   { name: 'Creator', role: 'Micro-influencer being invited' },
   { name: 'Workbook Parser & Context Store', role: 'SheetJS parser + campaign store' },
   { name: 'Deterministic Rule Engine', role: 'Guardrails & negotiation state machine' },
-  { name: 'AI Classifier & Drafter', role: 'Claude, with rule-based fallback' },
-  { name: 'System Outbox', role: 'Sends every email, audits subjects' },
+  { name: 'Negotiation Agent', role: 'Claude with tools; rule-engine fallback' },
+  { name: 'Mail & Autopilot', role: 'Gmail send/read, runs every 5 min' },
 ];
 
 type Kind = 'step' | 'check' | 'ai' | 'context' | 'gate' | 'out';
@@ -66,18 +66,18 @@ export default function ComponentMap({ campaign }: { campaign: CampaignState | n
 
   const boxes: Box[] = [
     { id: 'm1', row: 0, col: 0, title: 'Uploads Creators + Invitations workbook (.xlsx)', kind: 'step', count: campaign ? campaign.fileName : undefined },
-    { id: 'mG', row: 0, col: 5, slot: 0, title: 'HUMAN REVIEW GATE: approve / reject out-of-scope terms', kind: 'gate', count: `${escalations} pending` },
+    { id: 'mG', row: 0, col: 5, slot: 0, title: 'HUMAN REVIEW GATE: replies APPROVE / REJECT to escalation', kind: 'gate', count: `${escalations} pending` },
     { id: 'mS', row: 0, col: 5, slot: 1, title: 'Reads the outreach summary', kind: 'step' },
-    { id: 'c1', row: 1, col: 0, title: 'Replies by email, or stays silent (timeout)', kind: 'step', count: `${replies} replies` },
+    { id: 'c1', row: 1, col: 0, title: 'Replies by email, or stays silent (reply timer fires)', kind: 'step', count: `${replies} replies` },
     { id: 'c2', row: 1, col: 5, title: 'Receives [INV-XXX] offer, counter or confirmation', kind: 'step' },
     { id: 'p1', row: 2, col: 1, slot: 0, title: 'Parse sheets, map header aliases, clean ₹ fees', kind: 'step', count: `${invs.length} rows` },
-    { id: 'p2', row: 2, col: 1, slot: 1, title: 'Log reply on the invite’s thread', kind: 'step' },
-    { id: 'x1', row: 2, col: 2, title: 'CONTEXT: brief, current / max fee, counters, full thread', kind: 'context' },
+    { id: 'p2', row: 2, col: 1, slot: 1, title: 'Read inbox, strip quotes, route to the invite thread', kind: 'step' },
+    { id: 'x1', row: 2, col: 2, title: 'CONTEXT: brief, fee position, counters, full thread + policy KB', kind: 'context' },
     { id: 'r1', row: 3, col: 3, slot: 0, title: 'Pre-flight: 9 checks. Any fail → 400, 0 emails', kind: 'check' },
     { id: 'r2', row: 3, col: 3, slot: 1, title: 'Decide: fee ≤ max, 1 counter, 1 clarify, 1 reminder, opt-out, escalate', kind: 'check' },
-    { id: 'a1', row: 4, col: 4, slot: 0, title: 'Classify reply → intent + fee (JSON)', kind: 'ai', count: `${classified} read` },
-    { id: 'a2', row: 4, col: 4, slot: 1, title: 'Draft email copy, then fee & subject post-check', kind: 'ai' },
-    { id: 'o1', row: 5, col: 5, slot: 0, title: '[INV-XXX] creator mail · ESCALATION [INV-XXX]', kind: 'out', count: `${outbox.length} sent` },
+    { id: 'a1', row: 4, col: 4, slot: 0, title: 'Research policy (tool) → judge intent + fee', kind: 'ai', count: `${classified} read` },
+    { id: 'a2', row: 4, col: 4, slot: 1, title: 'Write reply → post-check → rewrite if rejected', kind: 'ai' },
+    { id: 'o1', row: 5, col: 5, slot: 0, title: 'Send via Gmail: [INV-XXX] · ESCALATION [INV-XXX]', kind: 'out', count: `${outbox.length} sent` },
     { id: 'o2', row: 5, col: 5, slot: 1, title: '“Creator outreach summary” when all invites are closed', kind: 'out', count: invs.length ? `${resolved}/${invs.length}` : undefined },
   ];
   const byId = Object.fromEntries(boxes.map((b) => [b.id, b]));

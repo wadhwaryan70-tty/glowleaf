@@ -3,6 +3,7 @@
 // "Creator outreach summary".
 import type { CampaignState, EmailMessage, InvitationState } from '../types';
 import { TERMINAL_STATUSES } from '../types';
+import { senderAddress } from '../mail/transport';
 
 export const SENDER = 'partnerships@glowleaf.in';
 export const SUMMARY_SUBJECT = 'Creator outreach summary';
@@ -121,7 +122,7 @@ export const bodies = {
       `Requested out-of-scope terms: ${details}\n` +
       `Fee status: current offer ₹${inv.currentOfferedFee} / max approved ₹${inv.maxFee} (standard ₹${inv.standardFee})\n\n` +
       `Creator's exact words:\n"${quote}"\n\n` +
-      `Please approve or reject these terms in the Glowleaf Creator Operations console.`
+      `To decide, just reply to this email with APPROVE (confirm the deal at the current fee) or REJECT (politely close the thread). The agent will act on your reply automatically. You can also use the Approve / Reject buttons in the Glowleaf Creator Operations console.`
     );
   },
 };
@@ -165,7 +166,7 @@ export function refreshSummary(state: CampaignState): EmailMessage[] {
     makeEmail({
       direction: 'OUTBOUND_MANAGER',
       to,
-      from: SENDER,
+      from: senderAddress(),
       subject: SUMMARY_SUBJECT,
       body: state.summaryText,
       kind: 'SUMMARY',

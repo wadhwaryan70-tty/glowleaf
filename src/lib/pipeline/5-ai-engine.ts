@@ -1,12 +1,15 @@
-// Stage 5 — AI: read the creator's reply and decide what they meant
-// (intent, fee figure, out-of-scope asks). Uses Claude when ANTHROPIC_API_KEY
-// is set; otherwise — or if the call fails — a deterministic rule engine.
-// The AI only *reads* and *drafts*; Stage 4 decides what actually happens.
+// Stage 5 — AI: the negotiation agent.
+// With ANTHROPIC_API_KEY set, a Claude agent works each reply in a tool loop:
+//   observe the thread -> research Glowleaf policy (lookup_policy tool) ->
+//   submit its judgement (submit_judgement tool) -> [Stage 4 rules decide] ->
+//   write the reply -> deterministic post-check -> rewrite if a check fails.
+// Without a key (or if the API fails) a deterministic rule engine does the same
+// job, so the system never stops. The agent reads and writes; it can never
+// move money: fees, caps and statuses are enforced by Stage 4.
 import Anthropic from '@anthropic-ai/sdk';
-import { z } from 'zod';
-import { zodOutputFormat } from '@anthropic-ai/sdk/helpers/zod';
 import type { AiClassification, ReplyIntent } from '../types';
 import type { InvitationContext } from './3-context';
+import { answersForQuestions, lookupPolicy } from '../policy';
 
 export const AI_MODEL = 'claude-opus-5-5';
 
@@ -236,141 +239,258 @@ export function classifyWithRules(reply: string, ctx: InvitationContext): AiClas
   }
 }
 
+
 // ---------------------------------------------------------------------------
-// LLM classifier
+// Agent trace (what the agent did, surfaced in the UI activity feed)
 // ---------------------------------------------------------------------------
 
-const ClassificationSchema = z.object({
-  intent: z.enum(['ACCEPT', 'COUNTER_OFFER', 'OUT_OF_SCOPE_TERMS', 'DECLINE', 'OPT_OUT', 'UNCLEAR']),
-  proposedFee: z.number().nullable(),
-  explicitFeeConfirmed: z.boolean(),
-  outOfScopeDetails: z.string().nullable(),
-  reasoning: z.string(),
-});
+export interface AgentTrace {
+  phase: 'RESEARCH' | 'JUDGE' | 'ACT' | 'CHECK';
+  text: string;
+}
 
-const SYSTEM_PROMPT = `You read email replies from Indian micro-creators to Glowleaf, a Mumbai skincare brand, and classify them. You never decide outcomes; a rule engine does that from your reading.
+// ---------------------------------------------------------------------------
+// Claude agent: judge a reply
+// ---------------------------------------------------------------------------
 
-Intents:
-- ACCEPT: creator agrees to work with us. Set explicitFeeConfirmed=true only if they clearly say yes to a specific fee (ours or a stated number). Enthusiasm alone ("sounds great, would love to!") is ACCEPT with explicitFeeConfirmed=false.
-- COUNTER_OFFER: creator asks for a different fee. proposedFee is the INR integer they asked for ("15k" = 15000, "1.2 lakh" = 120000), or null if they gave no figure.
-- OUT_OF_SCOPE_TERMS: creator asks for anything not in the brief: category exclusivity, paid ad / usage rights, whitelisting, boosting, raw footage, licensing, long-term contracts, etc. Put a short description in outOfScopeDetails. This wins over ACCEPT and COUNTER_OFFER.
-- DECLINE: creator says no to this collaboration.
-- OPT_OUT: creator asks to stop being contacted / unsubscribe / remove them. This wins over everything.
-- UNCLEAR: anything else (questions without an answer, gibberish, ambiguous).
+const JUDGE_SYSTEM = `You are Glowleaf's creator-partnership agent. Glowleaf is a Mumbai skincare brand inviting micro-creators to paid campaigns. You work one email thread at a time and your goal is to lock good deals within budget, answer creators honestly, and never commit Glowleaf to anything outside the brief.
 
-Follower counts, view counts, dates and deliverable counts are not fees.`;
+For the creator's latest reply:
+1. If they ask questions (payment, shipping, approvals, usage, deadlines, ingredients...), call lookup_policy for each topic so your reply can answer truthfully. Never invent policy.
+2. Then call submit_judgement exactly once with your reading of the reply.
+
+Intent definitions:
+- ACCEPT: they agree to work with us. explicitFeeConfirmed=true only if they clearly say yes to a specific fee (ours, or a number they state). Enthusiasm alone ("sounds great, would love to!") is ACCEPT with explicitFeeConfirmed=false.
+- COUNTER_OFFER: they want a different fee. proposedFee = the INR integer they ask for ("15k" = 15000, "1.2 lakh" = 120000), or null if no figure.
+- OUT_OF_SCOPE_TERMS: they ask for anything not in the brief: category exclusivity, paid ad / usage rights, whitelisting, boosting, raw footage, licensing, long-term contracts. Wins over ACCEPT and COUNTER_OFFER.
+- DECLINE: they say no to this collaboration.
+- OPT_OUT: they ask to stop being contacted / unsubscribe. Wins over everything.
+- UNCLEAR: anything else, including questions with no answer to our offer.
+Follower counts, view counts, dates and deliverable counts are never fees.`;
+
+const TOOLS: Anthropic.Tool[] = [
+  {
+    name: 'lookup_policy',
+    description:
+      "Look up Glowleaf's creator-partnership policy on a topic (payment, shipping, content approval, usage rights, deadlines, ingredients, about the brand). Returns the official answer to quote to the creator.",
+    input_schema: {
+      type: 'object',
+      properties: { topic: { type: 'string', description: 'The question or topic, in a few words.' } },
+      required: ['topic'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'submit_judgement',
+    description: "Submit your final reading of the creator's latest reply. Call exactly once, after any policy lookups.",
+    input_schema: {
+      type: 'object',
+      properties: {
+        intent: { type: 'string', enum: ['ACCEPT', 'COUNTER_OFFER', 'OUT_OF_SCOPE_TERMS', 'DECLINE', 'OPT_OUT', 'UNCLEAR'] },
+        proposedFee: { anyOf: [{ type: 'integer' }, { type: 'null' }], description: 'INR integer, or null if no figure.' },
+        explicitFeeConfirmed: { type: 'boolean' },
+        outOfScopeDetails: { anyOf: [{ type: 'string' }, { type: 'null' }], description: 'Short description of out-of-scope asks, or null.' },
+        reasoning: { type: 'string', description: 'One sentence.' },
+      },
+      required: ['intent', 'proposedFee', 'explicitFeeConfirmed', 'outOfScopeDetails', 'reasoning'],
+      additionalProperties: false,
+    },
+  },
+];
 
 let client: Anthropic | null = null;
 function getClient() {
-  if (!client) client = new Anthropic({ timeout: 12_000, maxRetries: 1 });
+  if (!client) client = new Anthropic({ timeout: 20_000, maxRetries: 1 });
   return client;
 }
 
-async function classifyWithLlm(reply: string, ctx: InvitationContext): Promise<AiClassification> {
-  const user = `Campaign brief:
+function textOf(content: Anthropic.ContentBlock[]): string {
+  return content
+    .filter((b): b is Anthropic.TextBlock => b.type === 'text')
+    .map((b) => b.text)
+    .join('')
+    .trim();
+}
+
+async function agentJudge(reply: string, ctx: InvitationContext, trace: AgentTrace[]): Promise<AiClassification> {
+  const messages: Anthropic.MessageParam[] = [
+    {
+      role: 'user',
+      content: `Campaign brief:
 - Campaign: ${ctx.brief.campaign}
 - Product: ${ctx.brief.product}
 - Deliverables: ${ctx.brief.deliverables}
 - Posting deadline: ${ctx.brief.postingDeadline}
-- Our fee currently on the table: ₹${ctx.fees.currentOfferedFee}
+- Fee currently on the table: ₹${ctx.fees.currentOfferedFee}
 - In-scope terms: ${ctx.inScopeTerms.join('; ')}
+- Thread state: ${ctx.negotiation.status}, counters used ${ctx.negotiation.counterCount}/1, clarifications used ${ctx.negotiation.clarificationCount}/1
 
 Thread so far:
 ${ctx.threadHistory || '(none)'}
 
 <creator_reply>
 ${reply}
-</creator_reply>
-
-Classify the creator reply.`;
-
-  const response = await getClient().messages.parse({
-    model: AI_MODEL,
-    max_tokens: 2000,
-    system: SYSTEM_PROMPT,
-    output_config: { effort: 'low', format: zodOutputFormat(ClassificationSchema) },
-    messages: [{ role: 'user', content: user }],
-  });
-  if (response.stop_reason === 'refusal' || !response.parsed_output) {
-    throw new Error('LLM returned no parsed classification');
+</creator_reply>`,
+    },
+  ];
+  const notes: string[] = [];
+  for (let turn = 0; turn < 5; turn++) {
+    const res = await getClient().messages.create({
+      model: AI_MODEL,
+      max_tokens: 4000,
+      system: JUDGE_SYSTEM,
+      tools: TOOLS,
+      tool_choice: { type: 'auto' },
+      output_config: { effort: 'low' },
+      messages,
+    });
+    if (res.stop_reason === 'refusal') throw new Error('refusal');
+    messages.push({ role: 'assistant', content: res.content });
+    const uses = res.content.filter((b): b is Anthropic.ToolUseBlock => b.type === 'tool_use');
+    if (!uses.length) {
+      messages.push({ role: 'user', content: 'Please call submit_judgement now.' });
+      continue;
+    }
+    const results: Anthropic.ToolResultBlockParam[] = [];
+    for (const u of uses) {
+      if (u.name === 'lookup_policy') {
+        const topic = String((u.input as { topic?: string }).topic || '');
+        const hits = lookupPolicy(topic);
+        hits.forEach((h) => notes.includes(h.answer) || notes.push(h.answer));
+        trace.push({ phase: 'RESEARCH', text: `Looked up policy "${topic}" → ${hits.length ? hits.map((h) => h.topic).join(', ') : 'no policy found'}` });
+        results.push({
+          type: 'tool_result',
+          tool_use_id: u.id,
+          content: hits.length ? hits.map((h) => `[${h.topic}] ${h.answer}`).join('\n') : 'No policy on this topic. Do not promise anything; say the team will confirm.',
+        });
+      } else if (u.name === 'submit_judgement') {
+        const j = u.input as {
+          intent: ReplyIntent;
+          proposedFee: number | null;
+          explicitFeeConfirmed: boolean;
+          outOfScopeDetails: string | null;
+          reasoning: string;
+        };
+        return {
+          intent: j.intent,
+          proposedFee: j.proposedFee === null || j.proposedFee === undefined ? null : Math.round(Number(j.proposedFee)),
+          explicitFeeConfirmed: Boolean(j.explicitFeeConfirmed),
+          outOfScopeDetails: j.outOfScopeDetails ?? null,
+          reasoning: j.reasoning,
+          source: 'llm',
+          policyNotes: notes,
+        };
+      } else {
+        results.push({ type: 'tool_result', tool_use_id: u.id, content: 'Unknown tool.', is_error: true });
+      }
+    }
+    messages.push({ role: 'user', content: results });
   }
-  const p = response.parsed_output;
-  return {
-    intent: p.intent,
-    proposedFee: p.proposedFee === null ? null : Math.round(p.proposedFee),
-    explicitFeeConfirmed: p.explicitFeeConfirmed,
-    outOfScopeDetails: p.outOfScopeDetails,
-    reasoning: p.reasoning,
-    source: 'llm',
-  };
+  throw new Error('agent did not submit a judgement');
 }
 
 /**
- * Classify a reply. The LLM reading is cross-checked against the rule engine:
- * opt-outs and out-of-scope asks found by rules always win (fail safe), and any
- * fee the LLM reports must actually appear in the text.
+ * Judge a reply. The agent's reading is cross-checked against the rule engine:
+ * opt-outs and out-of-scope asks the rules catch always win (fail safe), and
+ * any fee the agent reports must actually appear in the text.
  */
-export async function classifyReply(reply: string, ctx: InvitationContext): Promise<AiClassification> {
+export async function classifyReply(reply: string, ctx: InvitationContext, trace: AgentTrace[] = []): Promise<AiClassification> {
   const rules = classifyWithRules(reply, ctx);
-  if (!aiEnabled()) return rules;
+  const ruleNotes = answersForQuestions(reply).map((p) => p.answer);
+  if (!aiEnabled()) {
+    if (ruleNotes.length) trace.push({ phase: 'RESEARCH', text: `Matched ${ruleNotes.length} policy answer(s) to the creator's questions.` });
+    trace.push({ phase: 'JUDGE', text: `Rule engine: ${rules.intent}${rules.proposedFee !== null ? ` (₹${rules.proposedFee})` : ''}. ${rules.reasoning}` });
+    return { ...rules, policyNotes: ruleNotes };
+  }
   try {
-    const llm = await classifyWithLlm(reply, ctx);
+    const llm = await agentJudge(reply, ctx, trace);
     if (rules.intent === 'OPT_OUT' || rules.intent === 'OUT_OF_SCOPE_TERMS') {
-      return { ...rules, reasoning: `${rules.reasoning} (rule safety net overrides LLM: ${llm.intent})` };
+      trace.push({ phase: 'CHECK', text: `Safety net: rules detected ${rules.intent}, overriding agent's ${llm.intent}.` });
+      return { ...rules, policyNotes: llm.policyNotes, reasoning: `${rules.reasoning} (safety net over agent: ${llm.intent})` };
     }
     if (llm.proposedFee !== null) {
       const seen = extractFees(reply);
-      const offer = ctx.fees.currentOfferedFee;
-      if (!seen.includes(llm.proposedFee) && llm.proposedFee !== offer) {
+      if (!seen.includes(llm.proposedFee) && llm.proposedFee !== ctx.fees.currentOfferedFee) {
+        trace.push({ phase: 'CHECK', text: `Agent fee ₹${llm.proposedFee} is not in the email; using ₹${rules.proposedFee ?? 'none'}.` });
         llm.proposedFee = rules.proposedFee;
       }
     }
-    if (llm.intent === 'ACCEPT' && llm.explicitFeeConfirmed && llm.proposedFee === null) {
-      llm.proposedFee = ctx.fees.currentOfferedFee;
-    }
+    if (llm.intent === 'ACCEPT' && llm.explicitFeeConfirmed && llm.proposedFee === null) llm.proposedFee = ctx.fees.currentOfferedFee;
+    if (!llm.policyNotes?.length) llm.policyNotes = ruleNotes;
+    trace.push({ phase: 'JUDGE', text: `Agent: ${llm.intent}${llm.proposedFee !== null ? ` (₹${llm.proposedFee})` : ''}, fee confirmed: ${llm.explicitFeeConfirmed ? 'yes' : 'no'}. ${llm.reasoning}` });
     return llm;
-  } catch {
-    return { ...rules, reasoning: `${rules.reasoning} (LLM unavailable — rule engine used)` };
+  } catch (e) {
+    trace.push({ phase: 'JUDGE', text: `Agent unavailable (${(e as Error).message.slice(0, 60)}); rule engine: ${rules.intent}. ${rules.reasoning}` });
+    return { ...rules, policyNotes: ruleNotes, reasoning: `${rules.reasoning} (agent unavailable — rule engine used)` };
   }
 }
 
 // ---------------------------------------------------------------------------
-// LLM drafting with deterministic post-check
+// Claude agent: write the reply, with deterministic post-check + self-correction
 // ---------------------------------------------------------------------------
 
 const FORBIDDEN_IN_DRAFT = /exclusiv|usage rights|ad rights|whitelist|boost|perpetu|licens|raw footage/i;
 
-/** Verify a drafted email body keeps the deterministic facts and promises nothing extra. */
-export function draftPassesChecks(draft: string, targetFee: number | null, maxFee: number, baseBody: string): boolean {
-  if (!draft || draft.length < 40 || draft.length > 2500) return false;
-  if (targetFee !== null && !draft.includes(`₹${targetFee}`)) return false;
-  const amounts = extractFees(draft);
-  if (amounts.some((a) => a > maxFee)) return false;
-  if (FORBIDDEN_IN_DRAFT.test(draft) && !FORBIDDEN_IN_DRAFT.test(baseBody)) return false;
-  return true;
+/** Problems with a drafted email body; empty array means it passes. */
+export function draftProblems(draft: string, targetFee: number | null, maxFee: number, baseBody: string): string[] {
+  const p: string[] = [];
+  if (!draft || draft.length < 40) p.push('Draft is empty or too short.');
+  if (draft.length > 2500) p.push('Draft is too long; keep it under 200 words.');
+  if (targetFee !== null && !draft.includes(`₹${targetFee}`)) p.push(`Must state the fee exactly as ₹${targetFee} (no commas).`);
+  const over = extractFees(draft).filter((a) => a > maxFee);
+  if (over.length) p.push(`Mentions ₹${over[0]}, above the approved maximum. Remove it.`);
+  if (FORBIDDEN_IN_DRAFT.test(draft) && !FORBIDDEN_IN_DRAFT.test(baseBody)) p.push('Must not mention exclusivity, usage/ad rights, whitelisting, boosting or licensing.');
+  return p;
 }
 
-export async function polishEmailBody(
-  baseBody: string,
-  opts: { targetFee: number | null; maxFee: number; purpose: string },
-): Promise<string> {
-  if (!aiEnabled()) return baseBody;
-  try {
-    const res = await getClient().messages.create({
-      model: AI_MODEL,
-      max_tokens: 2000,
-      output_config: { effort: 'low' },
-      system:
-        'You polish short operational emails for Glowleaf, a Mumbai skincare brand. Warm, concise, plain text, no emoji, no markdown. Keep every fact, date and rupee amount exactly as written (amounts look like ₹12000; do not add commas). Do not add new offers, terms, rights or amounts. Return only the email body.',
-      messages: [{ role: 'user', content: `Purpose: ${opts.purpose}\n\nEmail body to polish:\n${baseBody}` }],
-    });
-    const text = res.content
-      .filter((b): b is Anthropic.TextBlock => b.type === 'text')
-      .map((b) => b.text)
-      .join('')
-      .trim();
-    return draftPassesChecks(text, opts.targetFee, opts.maxFee, baseBody) ? text : baseBody;
-  } catch {
-    return baseBody;
+/** Kept for compatibility with earlier tests. */
+export function draftPassesChecks(draft: string, targetFee: number | null, maxFee: number, baseBody: string): boolean {
+  return draftProblems(draft, targetFee, maxFee, baseBody).length === 0;
+}
+
+export interface WriteRequest {
+  purpose: string;
+  baseBody: string;
+  targetFee: number | null;
+  maxFee: number;
+  creatorMessage?: string;
+  policyNotes?: string[];
+  creatorName: string;
+}
+
+export async function writeEmailBody(req: WriteRequest, trace: AgentTrace[] = []): Promise<string> {
+  if (!aiEnabled()) return req.baseBody;
+  const messages: Anthropic.MessageParam[] = [
+    {
+      role: 'user',
+      content: `Write the email body Glowleaf sends next.
+
+What this email must do (decided by Glowleaf's rules, do not change it): ${req.purpose}
+
+Facts email (every fact, date and ₹ amount here must survive exactly):
+<facts>
+${req.baseBody}
+</facts>
+${req.creatorMessage ? `\nThe creator's latest message, which you are replying to:\n<creator_message>\n${req.creatorMessage}\n</creator_message>\n` : ''}${req.policyNotes?.length ? `\nOfficial policy answers to use for the creator's questions:\n${req.policyNotes.map((n) => `- ${n}`).join('\n')}\n` : ''}
+Rules: plain text, warm and concise (under 170 words), no emoji, no markdown. Address ${req.creatorName.split(' ')[0]} by first name. Answer any questions the creator asked using only the policy answers above. Write amounts like ₹12000 (no commas). Do not add offers, amounts, terms or rights. End with the same sign-off as the facts email. Return only the email body.`,
+    },
+  ];
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const res = await getClient().messages.create({ model: AI_MODEL, max_tokens: 3000, output_config: { effort: 'low' }, messages });
+      const draft = textOf(res.content);
+      const problems = draftProblems(draft, req.targetFee, req.maxFee, req.baseBody);
+      if (!problems.length) {
+        trace.push({ phase: 'ACT', text: `Agent wrote the email${attempt > 1 ? ' after one self-correction' : ''}; post-check passed.` });
+        return draft;
+      }
+      trace.push({ phase: 'CHECK', text: `Post-check rejected draft ${attempt}: ${problems.join(' ')}` });
+      messages.push({ role: 'assistant', content: res.content.filter((b) => b.type === 'text') });
+      messages.push({ role: 'user', content: `Your draft failed Glowleaf's checks: ${problems.join(' ')} Rewrite the whole email fixing this.` });
+    } catch {
+      break;
+    }
   }
+  trace.push({ phase: 'ACT', text: 'Used the rule-built template email (agent draft unavailable or failed checks).' });
+  return req.baseBody;
 }

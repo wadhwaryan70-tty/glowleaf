@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { CampaignState, EmailMessage, InvitationState, InviteStatus } from '@/lib/types';
+import type { AgentStep, CampaignState, EmailMessage, InvitationState, InviteStatus } from '@/lib/types';
 import ComponentMap from './ComponentMap';
 
 const TERMINAL: InviteStatus[] = ['CONFIRMED', 'DECLINED', 'NO_RESPONSE', 'ESCALATED'];
@@ -25,6 +25,20 @@ const PRESETS: { label: string; text: (i: InvitationState) => string }[] = [
   { label: 'Opt Out', text: () => 'Please stop emailing me and remove me from your list.' },
 ];
 
+interface SystemStatus {
+  email: { mode: 'live' | 'simulated'; sender: string | null };
+  agent: { mode: 'claude' | 'rules'; model: string | null };
+  storage: 'redis' | 'file';
+  replyTimeoutMinutes: number;
+  lastAutopilot: { ranAt: string; routed: number; timeouts: number; newMails: number; ok: boolean; error?: string } | null;
+}
+
+function fmtMinutes(m: number) {
+  if (m % 1440 === 0) return `${m / 1440} day${m === 1440 ? '' : 's'}`;
+  if (m % 60 === 0) return `${m / 60} h`;
+  return `${m} min`;
+}
+
 export default function Workbench() {
   const [campaign, setCampaign] = useState<CampaignState | null>(null);
   const [errors, setErrors] = useState<string[] | null>(null);
@@ -38,6 +52,9 @@ export default function Workbench() {
   const [showMap, setShowMap] = useState(false);
   const [copied, setCopied] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  const [sys, setSys] = useState<SystemStatus | null>(null);
+  const [piloting, setPiloting] = useState(false);
+  const [activityScope, setActivityScope] = useState<'ALL' | 'SELECTED'>('ALL');
   const fileRef = useRef<HTMLInputElement>(null);
   const simRef = useRef<HTMLDivElement>(null);
 
@@ -81,6 +98,47 @@ export default function Workbench() {
     return () => clearInterval(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  const loadStatus = useCallback(async () => {
+    try {
+      setSys(await fetch('/api/status').then((r) => r.json()));
+    } catch {
+      /* offline */
+    }
+  }, []);
+
+  useEffect(() => {
+    loadStatus();
+  }, [loadStatus]);
+
+  const runAutopilot = useCallback(
+    async (manual: boolean) => {
+      if (manual) setPiloting(true);
+      try {
+        await fetch('/api/autopilot', { method: 'POST' });
+        const cur = campaignRef.current;
+        if (cur) {
+          const j = await fetch(`/api/campaign/latest?id=${encodeURIComponent(cur.id)}`).then((r) => r.json());
+          if (j?.campaign && j.campaign.id === campaignRef.current?.id && !busyRef.current) adopt(j.campaign);
+        }
+        await loadStatus();
+      } catch {
+        /* offline */
+      } finally {
+        if (manual) setPiloting(false);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [loadStatus],
+  );
+
+  // While the dashboard is open the autopilot runs every 30s, on top of the server-side schedule.
+  useEffect(() => {
+    const t = setInterval(() => {
+      if (campaignRef.current && !document.hidden && !busyRef.current) runAutopilot(false);
+    }, 30_000);
+    return () => clearInterval(t);
+  }, [runAutopilot]);
 
   const adopt = useCallback((c: CampaignState | null, keepSelection = true) => {
     setCampaign(c);
@@ -232,6 +290,44 @@ export default function Workbench() {
           </button>
         </div>
       </header>
+
+      <section data-testid="autopilot-bar" className="mt-4 flex flex-col gap-3 border border-hairline bg-surface px-4 py-3 lg:flex-row lg:items-center lg:justify-between">
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs">
+          <span className="font-semibold uppercase tracking-wide text-pine">Autopilot on</span>
+          <StatusChip
+            testid="status-email"
+            label="Email"
+            value={sys ? (sys.email.mode === 'live' ? `Live · ${sys.email.sender}` : 'Simulated (no mailbox connected)') : '…'}
+            good={sys?.email.mode === 'live'}
+          />
+          <StatusChip
+            testid="status-agent"
+            label="Agent"
+            value={sys ? (sys.agent.mode === 'claude' ? `Claude (${sys.agent.model})` : 'Rule engine (no API key)') : '…'}
+            good={sys?.agent.mode === 'claude'}
+          />
+          <StatusChip testid="status-memory" label="Memory" value={sys ? (sys.storage === 'redis' ? 'Redis (durable)' : 'Server temp') : '…'} good={sys?.storage === 'redis'} />
+          <StatusChip testid="status-timer" label="Reply timer" value={sys ? fmtMinutes(sys.replyTimeoutMinutes) : '…'} />
+          <StatusChip
+            testid="status-last-run"
+            label="Last run"
+            value={
+              sys?.lastAutopilot
+                ? `${new Date(sys.lastAutopilot.ranAt).toLocaleTimeString('en-IN', { hour12: false })} · ${sys.lastAutopilot.routed} handled${sys.lastAutopilot.timeouts ? `, ${sys.lastAutopilot.timeouts} timers` : ''}`
+                : 'not yet'
+            }
+          />
+        </div>
+        <button
+          type="button"
+          onClick={() => runAutopilot(true)}
+          disabled={piloting}
+          data-testid="run-autopilot-btn"
+          className="shrink-0 border border-pine px-3 py-1.5 text-xs font-semibold text-pine hover:bg-linen disabled:opacity-60"
+        >
+          {piloting ? 'Checking inbox…' : 'Check inbox & run now'}
+        </button>
+      </section>
 
       {showMap && (
         <section className="mt-5">
@@ -412,7 +508,7 @@ export default function Workbench() {
           <section ref={simRef} data-testid="reply-simulator-form" className="border border-hairline bg-surface">
             <div className="border-b border-hairline px-4 py-3">
               <h2 className="font-display text-xl">Reply & Timeout Simulator</h2>
-              <p className="mt-0.5 text-xs text-moss">Play the creator. Every reply goes through the full pipeline: context → rules → AI → outbox.</p>
+              <p className="mt-0.5 text-xs text-moss">Real replies arrive by email and are handled automatically. Use this to play the creator and test any path.</p>
             </div>
             <div className="space-y-3 px-4 py-4">
               <div className="flex flex-wrap items-center gap-3">
@@ -605,6 +701,39 @@ export default function Workbench() {
             </div>
           </section>
 
+          <section data-testid="agent-activity" className="border border-hairline bg-surface">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline px-4 py-3">
+              <h2 className="font-display text-lg">Agent Activity</h2>
+              <div className="flex border border-hairline text-xs">
+                {(
+                  [
+                    ['ALL', 'All threads'],
+                    ['SELECTED', selected || 'Selected'],
+                  ] as const
+                ).map(([k, l]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    onClick={() => setActivityScope(k)}
+                    data-testid={`activity-filter-${k.toLowerCase()}`}
+                    className={`px-2.5 py-1 font-mono ${activityScope === k ? 'bg-pine text-canvas' : 'bg-surface text-ink hover:bg-linen'}`}
+                  >
+                    {l}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <ol className="max-h-[420px] divide-y divide-hairline overflow-y-auto">
+              {(() => {
+                const steps = [...(campaign?.agentLog ?? [])]
+                  .filter((s) => activityScope === 'ALL' || s.inviteId === selected || s.inviteId === null)
+                  .reverse();
+                if (!steps.length) return <li className="px-4 py-4 text-xs text-moss">The agent’s observations, judgements and actions appear here.</li>;
+                return steps.slice(0, 150).map((st, i) => <ActivityItem key={`${st.ts}-${i}`} st={st} />);
+              })()}
+            </ol>
+          </section>
+
           <section data-testid="outbox-log" className="border border-hairline bg-surface">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-hairline px-4 py-3">
               <h2 className="font-display text-lg">
@@ -642,6 +771,56 @@ export default function Workbench() {
         </aside>
       </div>
     </div>
+  );
+}
+
+function StatusChip({ label, value, good, testid }: { label: string; value: string; good?: boolean; testid: string }) {
+  return (
+    <span className="inline-flex items-center gap-1.5" data-testid={testid}>
+      <span className={`inline-block h-1.5 w-1.5 ${good ? 'bg-ok' : 'bg-hairline'}`} />
+      <span className="text-moss">{label}</span>
+      <span className="font-mono text-ink">{value}</span>
+    </span>
+  );
+}
+
+const PHASE_STYLE: Record<AgentStep['phase'], string> = {
+  OBSERVE: 'text-moss border-hairline bg-canvas',
+  RESEARCH: 'text-ok border-ok-line bg-ok-bg',
+  JUDGE: 'text-pine border-hairline bg-linen',
+  DECIDE: 'text-ink border-ink/30 bg-surface',
+  ACT: 'text-canvas border-pine bg-pine',
+  CHECK: 'text-clay border-clay-line bg-clay-bg',
+  SCHEDULE: 'text-moss border-muted-line bg-muted-bg',
+  CONCLUDE: 'text-ok border-ok-line bg-ok-bg',
+};
+
+function ActivityItem({ st }: { st: AgentStep }) {
+  return (
+    <li className="px-4 py-2" data-testid="activity-step" data-phase={st.phase}>
+      <div className="flex items-center gap-2 text-[11px]">
+        <span className={`border px-1.5 py-px font-mono text-[10px] font-medium ${PHASE_STYLE[st.phase]}`}>{st.phase}</span>
+        {st.inviteId && <span className="font-mono text-moss">{st.inviteId}</span>}
+        <span className="ml-auto font-mono text-moss tnum">{new Date(st.ts).toLocaleTimeString('en-IN', { hour12: false })}</span>
+      </div>
+      <p className="mt-1 text-xs leading-5 text-ink">{st.text}</p>
+    </li>
+  );
+}
+
+function DeliveryBadge({ m }: { m: EmailMessage }) {
+  if (!m.delivery) return null;
+  const map = {
+    SENT: ['Delivered', 'border-ok-line bg-ok-bg text-ok'],
+    SIMULATED: ['Simulated', 'border-muted-line bg-muted-bg text-moss'],
+    FAILED: ['Failed', 'border-clay-line bg-clay-bg text-clay'],
+    PENDING: ['Queued', 'border-hairline bg-linen text-moss'],
+  } as const;
+  const [label, cls] = map[m.delivery];
+  return (
+    <span title={m.deliveryError} className={`border px-1 py-px font-mono text-[10px] ${cls}`} data-testid="delivery-badge">
+      {label}
+    </span>
   );
 }
 
@@ -692,7 +871,10 @@ function OutboxItem({ m }: { m: EmailMessage }) {
     <li data-testid="outbox-item" data-direction={m.direction} className="px-4 py-2.5">
       <button type="button" onClick={() => setOpen((v) => !v)} className="w-full text-left">
         <div className="flex items-center justify-between gap-2 text-[11px] text-moss">
-          <span className={`font-semibold uppercase tracking-wide ${toManager ? 'text-clay' : ''}`}>{toManager ? 'To manager' : 'To creator'}</span>
+          <span className="flex items-center gap-2">
+            <span className={`font-semibold uppercase tracking-wide ${toManager ? 'text-clay' : ''}`}>{toManager ? 'To manager' : 'To creator'}</span>
+            <DeliveryBadge m={m} />
+          </span>
           <span className="font-mono tnum">{new Date(m.timestamp).toLocaleTimeString('en-IN', { hour12: false })}</span>
         </div>
         <p className="mt-0.5 text-[13px] text-ink" data-testid="outbox-subject">

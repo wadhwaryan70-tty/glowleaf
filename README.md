@@ -74,15 +74,38 @@ The AI only reads and drafts. Every decision (fees, statuses, which email goes o
 
 Click **View 6-Stage Component Map** in the app for the actor × stage diagram with live counts.
 
-## AI mode
+## Autonomous agent (no human in the loop)
 
-Without an API key, the app runs fully on a deterministic rule engine, which is what the automated tests use. Set `ANTHROPIC_API_KEY` to have Claude (`claude-opus-5-5`) classify replies and polish email wording. Opt-outs and out-of-scope requests caught by the rules always override the model. If the API call fails, the app falls back to the rules.
+Once a workbook is uploaded, every conversation runs by itself until it concludes:
+
+1. **Send:** opening offers go out by real email (Gmail), one thread per creator, subject `[INV-XXX] …`.
+2. **Receive:** the **autopilot** (`/api/autopilot`) reads the inbox every 5 minutes (GitHub Actions), every 30 seconds while the dashboard is open, and daily via Vercel Cron as a backup. It strips quoted history and routes each email to its thread using the subject, threading headers or sender.
+3. **Understand & judge:** a Claude agent (`claude-opus-5-5`) reads the reply with the full thread. It calls `lookup_policy` to answer the creator's questions (payment, shipping, approvals, usage, deadlines, ingredients), then calls `submit_judgement`. Rule-engine safety nets always win on opt-outs and out-of-scope asks.
+4. **Decide:** Stage 4 rules turn the judgement into the next move (confirm, counter once at max, clarify once, escalate, close). The agent can never go above `max_fee`.
+5. **Reply:** the agent writes a tailored email. A deterministic post-check verifies the exact fee, that no amount exceeds max, and that no out-of-scope promises are made. If the draft fails, the agent gets the error and rewrites it.
+6. **Follow up:** reply timers send one reminder, then close as `NO_RESPONSE` (`REPLY_TIMEOUT_MINUTES`, default 1440).
+7. **Escalate:** out-of-scope asks go to the manager as `ESCALATION [INV-XXX]`. The manager just **replies APPROVE or REJECT** to that email and the agent acts on it.
+8. **Conclude:** when every thread is closed, `Creator outreach summary` is emailed to the manager.
+
+Every step appears in the dashboard's **Agent Activity** feed (OBSERVE → RESEARCH → JUDGE → DECIDE → ACT → CHECK → CONCLUDE).
+
+Without an API key, the same loop runs on the deterministic rule engine, with keyword policy answers and template replies. Addresses at reserved test domains (`example.com`, `.test`) are never really emailed; they show as *Simulated*.
+
+### Environment variables (Vercel → Settings → Environment Variables)
+
+| Variable | Purpose |
+|---|---|
+| `GMAIL_USER` | The Gmail address the agent sends from and reads |
+| `GMAIL_APP_PASSWORD` | A Google app password for that account (needs 2-Step Verification) |
+| `ANTHROPIC_API_KEY` | Turns on the Claude agent |
+| `KV_REST_API_URL`, `KV_REST_API_TOKEN` | Added automatically when you connect **Upstash Redis** in Vercel → Storage; makes conversations durable |
+| `REPLY_TIMEOUT_MINUTES` | Optional; minutes of silence before the reminder and then the close (default 1440) |
 
 ## Run locally
 
 ```bash
 npm install
-npm test        # 42 Vitest tests
+npm test        # 54 Vitest tests (incl. a fake-inbox autopilot run)
 npm run build
 npm run dev     # http://localhost:3000
 ```
