@@ -126,9 +126,10 @@ function lastMessageAt(inv: InvitationState): { at: number; outbound: boolean } 
   return { at: Date.parse(last.timestamp) || 0, outbound: last.direction !== 'INBOUND_CREATOR' };
 }
 
-async function fireTimers(c: CampaignState, now: number, report: AutopilotReport) {
+async function fireTimers(c: CampaignState, now: number, report: AutopilotReport, runDeadline: number) {
   const limit = replyTimeoutMinutes() * 60_000;
   for (const inv of c.invitations) {
+    if (Date.now() > runDeadline) return; // leave remaining timers for the next run
     if (inv.doNotContact || !WAITING_ON_CREATOR.includes(inv.status)) continue;
     const last = lastMessageAt(inv);
     if (!last.outbound || now - last.at < limit) continue;
@@ -170,7 +171,9 @@ export async function runAutopilot(opts: { fetcher?: typeof fetchInbox; now?: nu
   const fetcher = opts.fetcher ?? fetchInbox;
   const now = opts.now ?? Date.now();
 
-  const gotLock = await acquireLock('autopilot', 120);
+  const runStart = Date.now();
+  const runDeadline = runStart + 42_000; // stay well inside the 60s function limit
+  const gotLock = await acquireLock('autopilot', 70);
   if (!gotLock) return { ...report, ok: true, error: 'Another autopilot run is in progress.' };
   try {
     const all = await listCampaigns();
@@ -232,12 +235,13 @@ export async function runAutopilot(opts: { fetcher?: typeof fetchInbox; now?: nu
       }
     }
 
-    // 2) Timers + 3) delivery, per active campaign.
+    // 2) Timers + 3) delivery, per active campaign (newest first; inbox replies above always go first).
     for (const c of active) {
+      if (Date.now() > runDeadline) break;
       await withLock(`campaign:${c.id}`, async () => {
         const fresh = (await getCampaign(c.id)) ?? c;
         const before = fresh.version;
-        await fireTimers(fresh, now, report);
+        await fireTimers(fresh, now, report, runDeadline);
         const d = await deliverPending(fresh);
         report.delivered += d;
         if (fresh.version !== before || d > 0) {
