@@ -1,7 +1,7 @@
 // Inbound email: read new messages from the Glowleaf Gmail inbox over IMAP.
 import { ImapFlow } from 'imapflow';
 import { simpleParser } from 'mailparser';
-import { mailConfigured } from './transport';
+import { appPassword, mailConfigured } from './transport';
 
 export interface InboundMail {
   uid: number;
@@ -51,7 +51,7 @@ export async function fetchInbox(
     host: 'imap.gmail.com',
     port: 993,
     secure: true,
-    auth: { user: process.env.GMAIL_USER!, pass: process.env.GMAIL_APP_PASSWORD! },
+    auth: { user: process.env.GMAIL_USER!.trim(), pass: appPassword() },
     logger: false,
   });
   await client.connect();

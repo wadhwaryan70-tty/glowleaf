@@ -10,8 +10,13 @@ export function mailConfigured(): boolean {
   return Boolean(process.env.GMAIL_USER && process.env.GMAIL_APP_PASSWORD) && process.env.GLOWLEAF_EMAIL !== 'off';
 }
 
+/** Google shows app passwords as "abcd efgh ijkl mnop"; accept it with or without spaces. */
+export function appPassword(): string {
+  return (process.env.GMAIL_APP_PASSWORD || '').replace(/\s+/g, '');
+}
+
 export function senderAddress(): string {
-  return process.env.GMAIL_USER || 'partnerships@glowleaf.in';
+  return (process.env.GMAIL_USER || 'partnerships@glowleaf.in').trim().toLowerCase();
 }
 
 export function isReservedAddress(addr: string): boolean {
@@ -25,7 +30,7 @@ function getTransport() {
       host: 'smtp.gmail.com',
       port: 465,
       secure: true,
-      auth: { user: process.env.GMAIL_USER, pass: process.env.GMAIL_APP_PASSWORD },
+      auth: { user: process.env.GMAIL_USER?.trim(), pass: appPassword() },
     });
   }
   return transporter;
