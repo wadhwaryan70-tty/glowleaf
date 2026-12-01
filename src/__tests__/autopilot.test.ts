@@ -18,8 +18,10 @@ import type { CampaignState } from '@/lib/types';
 let inbox: InboundMail[] = [];
 let uid = 1;
 let seen = new Set<number>();
-const fetcher = async () => ({
-  mails: inbox.filter((m) => !seen.has(m.uid)),
+let askedFor: string[] = [];
+const fetcher = async (_since: Date, contacts: string[] = []) => ({
+  // Like the real IMAP search: unread mail from campaign contacts only.
+  mails: inbox.filter((m) => !seen.has(m.uid) && (askedFor = contacts.map((c) => c.toLowerCase())).includes(m.from)),
   markSeen: async (u: number[]) => u.forEach((x) => seen.add(x)),
   close: async () => {},
 });
@@ -128,11 +130,31 @@ describe('autopilot: no human in the loop', () => {
     expect(inv(c, 'INV-005').thread.filter((m) => m.direction === 'OUTBOUND_CREATOR')).toHaveLength(1);
   });
 
-  it('leaves unrelated mail unread for a human', async () => {
+  it('only asks the mailbox for mail from campaign contacts; other mail is never read', async () => {
     receive('newsletter@shop.com', 'Big sale', 'Buy now');
     const r = await run();
-    expect(r.ignored).toBe(1);
+    expect(r.newMails).toBe(0);
     expect(seen.size).toBe(0);
+    expect(askedFor).toContain('riya.kapoor@example.com');
+    expect(askedFor).toContain('manager@example.com');
+    expect(askedFor).not.toContain('newsletter@shop.com');
+  });
+
+  it('works when the manager is also the sending account', async () => {
+    process.env.GMAIL_USER = 'manager@example.com'; // sender == manager, no password so still simulated
+    try {
+      receive('kavya.iyer@example.com', 'Re: [INV-004] x', 'Only with exclusivity, please.');
+      await run();
+      // our own escalation copy landing in the inbox must be ignored…
+      receive('manager@example.com', 'ESCALATION [INV-004]', 'Manager review needed…');
+      // …but the manager's reply from the same address is acted on
+      receive('manager@example.com', 'Re: ESCALATION [INV-004]', 'REJECT');
+      await run();
+      const c = (await getLatestCampaign())!;
+      expect(inv(c, 'INV-004').status).toBe('DECLINED');
+    } finally {
+      delete process.env.GMAIL_USER;
+    }
   });
 });
 

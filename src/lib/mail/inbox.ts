@@ -36,8 +36,17 @@ export function stripQuoted(text: string): string {
   return t.trim();
 }
 
-export async function fetchInbox(sinceDate: Date, maxMessages = 25): Promise<{ mails: InboundMail[]; markSeen: (uids: number[]) => Promise<void>; close: () => Promise<void> }> {
-  if (!mailConfigured()) return { mails: [], markSeen: async () => {}, close: async () => {} };
+/**
+ * Unread mail since `sinceDate`, but only from `fromAddresses` (the campaign's
+ * creators and managers). Nothing else in the mailbox is downloaded or touched.
+ */
+export async function fetchInbox(
+  sinceDate: Date,
+  fromAddresses: string[] = [],
+  maxMessages = 25,
+): Promise<{ mails: InboundMail[]; markSeen: (uids: number[]) => Promise<void>; close: () => Promise<void> }> {
+  const senders = [...new Set(fromAddresses.map((a) => a.trim().toLowerCase()).filter(Boolean))].slice(0, 60);
+  if (!mailConfigured() || !senders.length) return { mails: [], markSeen: async () => {}, close: async () => {} };
   const client = new ImapFlow({
     host: 'imap.gmail.com',
     port: 993,
@@ -49,7 +58,8 @@ export async function fetchInbox(sinceDate: Date, maxMessages = 25): Promise<{ m
   const lock = await client.getMailboxLock('INBOX');
   const mails: InboundMail[] = [];
   try {
-    const uids = (await client.search({ seen: false, since: sinceDate }, { uid: true })) || [];
+    const fromFilter = senders.length === 1 ? { from: senders[0] } : { or: senders.map((f) => ({ from: f })) };
+    const uids = (await client.search({ seen: false, since: sinceDate, ...fromFilter }, { uid: true })) || [];
     const pick = (uids as number[]).slice(-maxMessages);
     if (pick.length) {
       for await (const msg of client.fetch(pick, { uid: true, source: true }, { uid: true })) {

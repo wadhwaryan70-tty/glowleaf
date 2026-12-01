@@ -181,13 +181,18 @@ export async function runAutopilot(opts: { fetcher?: typeof fetchInbox; now?: nu
     const since = new Date(Math.min(...active.map((c) => Date.parse(c.createdAt))) - 86_400_000);
     const useInbox = Boolean(opts.fetcher) || mailConfigured();
     if (useInbox) {
-      const box = await fetcher(since);
+      // Only ever look at mail from people in these campaigns.
+      const contacts = active.flatMap((c) => c.invitations.flatMap((i) => [i.creatorEmail, i.managerEmail]));
+      const box = await fetcher(since, contacts);
       report.checkedInbox = true;
       const seen: number[] = [];
       try {
         const me = senderAddress().toLowerCase();
         for (const mail of box.mails.sort((a, b) => a.date.localeCompare(b.date))) {
-          if (mail.from === me) continue;
+          // Our own outgoing copies are skipped, except a manager who is also the sender replying to an escalation.
+          const selfManagerReply =
+            mail.from === me && /^\s*re:/i.test(mail.subject) && /escalation\s*\[/i.test(mail.subject) && active.some((c) => c.invitations.some((i) => i.managerEmail.toLowerCase() === me));
+          if (mail.from === me && !selfManagerReply) continue;
           report.newMails++;
           const route = routeMail(mail, active);
           if (!route) {
