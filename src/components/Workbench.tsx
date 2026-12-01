@@ -53,6 +53,7 @@ export default function Workbench() {
   const [copied, setCopied] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [sys, setSys] = useState<SystemStatus | null>(null);
+  const [latestInfo, setLatestInfo] = useState<{ id: string; count: number; createdAt: string } | null>(null);
   const [piloting, setPiloting] = useState(false);
   const [activityScope, setActivityScope] = useState<'ALL' | 'SELECTED'>('ALL');
   const fileRef = useRef<HTMLInputElement>(null);
@@ -66,7 +67,16 @@ export default function Workbench() {
     } catch {
       /* storage blocked */
     }
-    if (!id) return;
+    if (!id) {
+      // Fresh visit: start clean, but offer to open the most recent campaign (e.g. one running on autopilot).
+      fetch('/api/campaign/latest')
+        .then((r) => r.json())
+        .then((j) => {
+          if (j?.campaign) setLatestInfo({ id: j.campaign.id, count: j.campaign.invitations.length, createdAt: j.campaign.createdAt });
+        })
+        .catch(() => {});
+      return;
+    }
     fetch(`/api/campaign/latest?id=${encodeURIComponent(id)}`)
       .then((r) => r.json())
       .then((j) => {
@@ -432,6 +442,22 @@ export default function Workbench() {
                     <tr>
                       <td colSpan={7} className="px-3 py-10 text-center text-moss" data-testid="ledger-empty">
                         Upload a campaign workbook or load the demo campaign to begin.
+                        {latestInfo && (
+                          <div className="mt-3">
+                            <button
+                              type="button"
+                              data-testid="open-latest-btn"
+                              onClick={async () => {
+                                const j = await fetch(`/api/campaign/latest?id=${encodeURIComponent(latestInfo.id)}`).then((r) => r.json());
+                                if (j?.campaign) adopt(j.campaign, false);
+                              }}
+                              className="border border-pine px-3 py-1.5 text-xs font-semibold text-pine hover:bg-linen"
+                            >
+                              Open latest campaign · <span className="font-mono">{latestInfo.id}</span> ({latestInfo.count} invites, started{' '}
+                              {new Date(latestInfo.createdAt).toLocaleTimeString('en-IN', { hour12: false, hour: '2-digit', minute: '2-digit' })})
+                            </button>
+                          </div>
+                        )}
                       </td>
                     </tr>
                   )}
