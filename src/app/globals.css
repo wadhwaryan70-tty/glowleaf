@@ -1,0 +1,69 @@
+@import 'tailwindcss';
+
+@theme {
+  --color-canvas: #faf8f5;
+  --color-linen: #f2efe9;
+  --color-surface: #ffffff;
+  --color-hairline: #dcd7cd;
+  --color-ink: #1a241e;
+  --color-moss: #5c665f;
+  --color-pine: #243b2e;
+  --color-pine-hover: #1b2e23;
+  --color-ok: #2f5d41;
+  --color-ok-bg: #e6f0ea;
+  --color-ok-line: #b8d4c2;
+  --color-clay: #a84a28;
+  --color-clay-bg: #f9ebe6;
+  --color-clay-line: #e5bfb2;
+  --color-muted-bg: #eceae4;
+  --color-muted-line: #d4d0c7;
+
+  --font-serif: var(--font-newsreader), Georgia, serif;
+  --font-sans: var(--font-jakarta), system-ui, sans-serif;
+  --font-mono: var(--font-jetbrains), ui-monospace, monospace;
+}
+
+html,
+body {
+  background: var(--color-canvas);
+  color: var(--color-ink);
+}
+
+body {
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+.font-display {
+  font-family: var(--font-serif);
+  letter-spacing: -0.02em;
+}
+
+.tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+input[type='file']::file-selector-button {
+  font-family: var(--font-sans);
+  font-weight: 600;
+  font-size: 13px;
+  background: var(--color-pine);
+  color: var(--color-canvas);
+  border: 0;
+  padding: 8px 14px;
+  margin-right: 12px;
+  cursor: pointer;
+}
+
+input[type='file']::file-selector-button:hover {
+  background: var(--color-pine-hover);
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-pine);
+  outline-offset: 2px;
+}
+
+::selection {
+  background: #d9e6dd;
+}
