@@ -80,7 +80,7 @@ Once a workbook is uploaded, every conversation runs by itself until it conclude
 
 1. **Send:** opening offers go out by real email (Gmail), one thread per creator, subject `[INV-XXX] …`.
 2. **Receive:** the **autopilot** (`/api/autopilot`) reads the inbox every 5 minutes (GitHub Actions), every 30 seconds while the dashboard is open, and daily via Vercel Cron as a backup. It strips quoted history and routes each email to its thread using the subject, threading headers or sender.
-3. **Understand & judge:** a Claude agent (`claude-opus-5-5`) reads the reply with the full thread. It calls `lookup_policy` to answer the creator's questions (payment, shipping, approvals, usage, deadlines, ingredients), then calls `submit_judgement`. Rule-engine safety nets always win on opt-outs and out-of-scope asks.
+3. **Understand & judge:** an AI agent (Claude `claude-opus-5-5` if `ANTHROPIC_API_KEY` is set, otherwise Google Gemini on the free AI Studio tier via `GEMINI_API_KEY`, with automatic fallback across free Gemini models when one is overloaded) reads the reply with the full thread. It calls `lookup_policy` to answer the creator's questions (payment, shipping, approvals, usage, deadlines, ingredients), then calls `submit_judgement`. Rule-engine safety nets always win on opt-outs and out-of-scope asks.
 4. **Decide:** Stage 4 rules turn the judgement into the next move (confirm, counter once at max, clarify once, escalate, close). The agent can never go above `max_fee`.
 5. **Reply:** the agent writes a tailored email. A deterministic post-check verifies the exact fee, that no amount exceeds max, and that no out-of-scope promises are made. If the draft fails, the agent gets the error and rewrites it.
 6. **Follow up:** reply timers send one reminder, then close as `NO_RESPONSE` (`REPLY_TIMEOUT_MINUTES`, default 1440).
@@ -97,15 +97,16 @@ Without an API key, the same loop runs on the deterministic rule engine, with ke
 |---|---|
 | `GMAIL_USER` | The Gmail address the agent sends from and reads |
 | `GMAIL_APP_PASSWORD` | A Google app password for that account (needs 2-Step Verification) |
-| `ANTHROPIC_API_KEY` | Turns on the Claude agent |
-| `KV_REST_API_URL`, `KV_REST_API_TOKEN` | Added automatically when you connect **Upstash Redis** in Vercel → Storage; makes conversations durable |
+| `ANTHROPIC_API_KEY` | Runs the agent on Claude (paid) |
+| `GEMINI_API_KEY` | Runs the agent on Google Gemini (free tier, aistudio.google.com) |
+| `REDIS_URL` (or `KV_REST_API_URL` + `KV_REST_API_TOKEN`) | Added automatically when you connect Redis in Vercel → Storage; makes conversations durable |
 | `REPLY_TIMEOUT_MINUTES` | Optional; minutes of silence before the reminder and then the close (default 1440) |
 
 ## Run locally
 
 ```bash
 npm install
-npm test        # 54 Vitest tests (incl. a fake-inbox autopilot run)
+npm test        # 60 Vitest tests (incl. a fake-inbox autopilot run and a mocked Gemini agent)
 npm run build
 npm run dev     # http://localhost:3000
 ```
