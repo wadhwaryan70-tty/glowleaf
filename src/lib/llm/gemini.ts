@@ -24,21 +24,33 @@ export function geminiKey(): string | undefined {
   return process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || process.env.GOOGLE_GENERATIVE_AI_API_KEY;
 }
 
-/** Models to try in order; the first that exists on the account is remembered. */
+/** Free-tier models to try, fastest-capable first. Overloaded or slow ones are skipped per call. */
 function candidateModels(): string[] {
   const pinned = process.env.GEMINI_MODEL;
-  return [...new Set([pinned, 'gemini-flash-latest', 'gemini-2.5-flash', 'gemini-2.0-flash'].filter(Boolean) as string[])];
+  return [
+    ...new Set(
+      [pinned, 'gemini-flash-latest', 'gemini-flash-lite-latest', 'gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'].filter(Boolean) as string[],
+    ),
+  ];
 }
-let workingModel: string | null = null;
+let lastGoodModel: string | null = null;
+const missingModels = new Set<string>();
 export function geminiModel(): string {
-  return workingModel || candidateModels()[0];
+  return lastGoodModel || candidateModels()[0];
 }
 
 // Different Gemini generations take different "think less" settings. Try the
-// newest form first, fall back on a 400, and remember what the model accepts.
+// newest form first, fall back on a 400, and remember what each model accepts.
 const THINKING_VARIANTS: (Record<string, unknown> | null)[] = [{ thinkingLevel: 'low' }, { thinkingBudget: 0 }, null];
-let thinkingIdx = 0;
+const thinkingIdx = new Map<string, number>();
 
+const PER_MODEL_TIMEOUT_MS = 12_000;
+
+/**
+ * One generateContent call. Tries the last model that worked first; on
+ * overload (429/503/500), timeout or a missing model it moves on to the next
+ * free model, until the caller's time budget runs out.
+ */
 export async function geminiGenerate(req: {
   system: string;
   contents: GeminiContent[];
@@ -47,15 +59,21 @@ export async function geminiGenerate(req: {
 }): Promise<GeminiContent> {
   const key = geminiKey();
   if (!key) throw new Error('No Gemini key');
-  const models = workingModel ? [workingModel] : candidateModels();
-  let lastErr = 'no model available';
-  for (const model of models) {
-    for (let t = thinkingIdx; t < THINKING_VARIANTS.length; t++) {
+  const deadline = Date.now() + (req.timeoutMs ?? 25_000);
+  const order = candidateModels().filter((m) => !missingModels.has(m));
+  if (lastGoodModel && order.includes(lastGoodModel)) order.unshift(...order.splice(order.indexOf(lastGoodModel), 1));
+  const errors: string[] = [];
+
+  for (const model of order) {
+    for (let t = thinkingIdx.get(model) ?? 0; t < THINKING_VARIANTS.length; t++) {
+      const left = deadline - Date.now();
+      if (left < 2000) throw new Error(`Gemini busy (${errors.join('; ') || 'out of time'})`);
       const thinking = THINKING_VARIANTS[t];
       const ctrl = new AbortController();
-      const timer = setTimeout(() => ctrl.abort(), req.timeoutMs ?? 25_000);
+      const timer = setTimeout(() => ctrl.abort(), Math.min(left, PER_MODEL_TIMEOUT_MS));
+      let res: Response;
       try {
-        const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+        res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
           method: 'POST',
           headers: { 'content-type': 'application/json', 'x-goog-api-key': key },
           signal: ctrl.signal,
@@ -68,32 +86,38 @@ export async function geminiGenerate(req: {
             generationConfig: { temperature: 0, maxOutputTokens: 2048, ...(thinking ? { thinkingConfig: thinking } : {}) },
           }),
         });
-        if (res.status === 404) {
-          lastErr = `model ${model} not found`;
-          break; // next model
-        }
-        const j = (await res.json()) as {
-          candidates?: { content?: GeminiContent; finishReason?: string }[];
-          error?: { message?: string };
-        };
-        if (res.status === 400 && thinking && /think/i.test(j.error?.message ?? '')) {
-          continue; // this model does not accept that thinking setting; try the next form
-        }
-        if (!res.ok) throw new Error(`Gemini ${res.status}: ${j.error?.message?.slice(0, 160) ?? 'error'}`);
-        const content = j.candidates?.[0]?.content;
-        if (!content?.parts?.length) throw new Error(`Gemini returned no content (${j.candidates?.[0]?.finishReason ?? 'unknown'})`);
-        workingModel = model;
-        thinkingIdx = t;
-        return { role: 'model', parts: content.parts };
       } catch (e) {
-        if ((e as Error).name === 'AbortError') throw new Error(`Gemini timed out after ${Math.round((req.timeoutMs ?? 25_000) / 1000)}s`);
-        throw e;
-      } finally {
         clearTimeout(timer);
+        errors.push(`${model} ${(e as Error).name === 'AbortError' ? 'slow' : 'unreachable'}`);
+        break; // next model
       }
+      clearTimeout(timer);
+      if (res.status === 404) {
+        missingModels.add(model);
+        errors.push(`${model} n/a`);
+        break;
+      }
+      const j = (await res.json().catch(() => ({}))) as {
+        candidates?: { content?: GeminiContent; finishReason?: string }[];
+        error?: { message?: string };
+      };
+      if (res.status === 400 && thinking && /think/i.test(j.error?.message ?? '')) continue; // try next thinking form
+      if (res.status === 429 || res.status >= 500) {
+        errors.push(`${model} ${res.status}`);
+        break; // overloaded / rate-limited: next model
+      }
+      if (!res.ok) throw new Error(`Gemini ${res.status}: ${j.error?.message?.slice(0, 160) ?? 'error'}`);
+      const content = j.candidates?.[0]?.content;
+      if (!content?.parts?.length) {
+        errors.push(`${model} empty (${j.candidates?.[0]?.finishReason ?? '?'})`);
+        break;
+      }
+      lastGoodModel = model;
+      thinkingIdx.set(model, t);
+      return { role: 'model', parts: content.parts };
     }
   }
-  throw new Error(lastErr);
+  throw new Error(`Gemini busy (${errors.join('; ') || 'no model available'})`);
 }
 
 export function geminiText(c: GeminiContent): string {
