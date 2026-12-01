@@ -522,7 +522,10 @@ export function draftPassesChecks(draft: string, targetFee: number | null, maxFe
 
 export interface WriteRequest {
   purpose: string;
+  /** Rule-built email (with policy answers) — sent as-is if the agent's draft fails. */
   baseBody: string;
+  /** The same email without the policy block: the facts the agent must keep. */
+  factsBody?: string;
   targetFee: number | null;
   maxFee: number;
   creatorMessage?: string;
@@ -531,16 +534,26 @@ export interface WriteRequest {
 }
 
 function writePrompt(req: WriteRequest): string {
-  return `Write the email body Glowleaf sends next.
+  const first = req.creatorName.split(' ')[0];
+  return `Write the next email from Glowleaf to ${first}, in your own words.
 
-What this email must do (decided by Glowleaf's rules, do not change it): ${req.purpose}
-
-Facts email (every fact, date and ₹ amount here must survive exactly):
+Goal of this email (decided by Glowleaf's rules; do not change it): ${req.purpose}
+${req.creatorMessage ? `\nWhat ${first} just wrote to us:\n<creator_message>\n${req.creatorMessage}\n</creator_message>\n` : ''}
+Facts to include (use these exact dates and ₹ amounts; the wording is yours):
 <facts>
-${req.baseBody}
+${req.factsBody ?? req.baseBody}
 </facts>
-${req.creatorMessage ? `\nThe creator's latest message, which you are replying to:\n<creator_message>\n${req.creatorMessage}\n</creator_message>\n` : ''}${req.policyNotes?.length ? `\nOfficial policy answers to use for the creator's questions:\n${req.policyNotes.map((n) => `- ${n}`).join('\n')}\n` : ''}
-Rules: plain text, warm and concise (under 170 words), no emoji, no markdown. Address ${req.creatorName.split(' ')[0]} by first name. Answer any questions the creator asked using only the policy answers above. Write amounts like ₹12000 (no commas). Do not add offers, amounts, terms or rights. End with the same sign-off as the facts email. Return only the email body.`;
+${req.policyNotes?.length ? `\nOfficial Glowleaf policy that answers ${first}'s questions (use only this; do not invent policy):\n${req.policyNotes.map((n) => `- ${n}`).join('\n')}\n` : ''}
+How to write it:
+- Respond to what ${first} actually said first. If they asked questions, answer them naturally in a sentence or two each, in prose (no bullet list), before moving on.
+- Then do the goal above clearly, restating the deliverables, posting deadline and fee.
+- Warm, human and concise: under 160 words, plain text, no emoji, no markdown, no subject line.
+- Write amounts exactly like ₹12000 (no commas). Never mention any amount other than the ones in the facts.
+- Do not add offers, discounts, terms, rights or promises that are not in the facts or policy.
+- Sign off exactly as:
+Warmly,
+Glowleaf Creator Partnerships
+Mumbai`;
 }
 
 const WRITER_SYSTEM = "You are Glowleaf's creator-partnership agent, writing short plain-text emails to Indian micro-creators on behalf of the brand.";

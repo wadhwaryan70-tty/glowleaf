@@ -16,6 +16,7 @@ import type { ParsedWorkbook, RawCreatorRow } from './2-input-parser';
 import { buildContext } from './3-context';
 import { classifyReply, writeEmailBody, type AgentTrace } from './5-ai-engine';
 import { senderAddress } from '../mail/transport';
+import { answersForQuestions } from '../policy';
 import {
   auditCreatorSubject,
   bodies,
@@ -267,7 +268,7 @@ async function sendDrafted(
   const trace = rc?.trace ?? [];
   const base = kind === 'DECLINE_ACK' || kind === 'DECLINE_CLOSE' ? body : withPolicyNotes(body, rc?.policyNotes);
   const finalBody = await writeEmailBody(
-    { purpose, baseBody: base, targetFee, maxFee: inv.maxFee, creatorMessage: rc?.creatorMessage, policyNotes: rc?.policyNotes, creatorName: inv.creatorName },
+    { purpose, baseBody: base, factsBody: body, targetFee, maxFee: inv.maxFee, creatorMessage: rc?.creatorMessage, policyNotes: rc?.policyNotes, creatorName: inv.creatorName },
     trace,
   );
   // Same subject as the opening email so the creator's mail client keeps one thread.
@@ -354,7 +355,9 @@ async function handleReply(state: CampaignState, inv: InvitationState, message: 
   inv.thread.push(inbound);
   const rc: ReplyCtx = { creatorMessage: message, trace: [] };
   const c: AiClassification = await classifyReply(message, ctx, rc.trace);
-  rc.policyNotes = c.policyNotes;
+  // Only answer questions the creator actually asked (the agent sometimes researches speculatively).
+  const askedSomething = /\?/.test(message) || answersForQuestions(message).length > 0;
+  rc.policyNotes = askedSomething ? c.policyNotes : [];
   inv.lastAiClassification = c;
   flushTrace(state, inv.inviteId, rc.trace);
 
