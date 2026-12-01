@@ -44,7 +44,8 @@ function fileLoad(): FileShape {
   try {
     const parsed = JSON.parse(fs.readFileSync(storePath(), 'utf8')) as FileShape;
     if (parsed?.campaigns) {
-      cache = { ...parsed, kv: parsed.kv ?? {} };
+      const kv = Object.fromEntries(Object.entries(parsed.kv ?? {}).filter(([k]) => !k.startsWith('lock:')));
+      cache = { ...parsed, kv };
       return cache;
     }
   } catch {
@@ -55,7 +56,9 @@ function fileLoad(): FileShape {
 }
 function filePersist() {
   try {
-    fs.writeFileSync(storePath(), JSON.stringify(cache));
+    // Locks are per-process only; never write them to disk, or another instance would wait on a stale one.
+    const kv = Object.fromEntries(Object.entries(cache?.kv ?? {}).filter(([k]) => !k.startsWith('lock:')));
+    fs.writeFileSync(storePath(), JSON.stringify({ ...cache, kv }));
   } catch {
     /* read-only FS: memory only */
   }
