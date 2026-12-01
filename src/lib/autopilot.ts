@@ -188,7 +188,11 @@ export async function runAutopilot(opts: { fetcher?: typeof fetchInbox; now?: nu
       const seen: number[] = [];
       try {
         const me = senderAddress().toLowerCase();
+        const runStarted = Date.now();
         for (const mail of box.mails.sort((a, b) => a.date.localeCompare(b.date))) {
+          // Each AI reply can take ~10-20s; stop picking up new mail before the 60s
+          // function limit. Unread mail is left for the next run.
+          if (Date.now() - runStarted > 30_000) break;
           // Our own outgoing copies are skipped, except a manager who is also the sender replying to an escalation.
           const selfManagerReply =
             mail.from === me && /^\s*re:/i.test(mail.subject) && /escalation\s*\[/i.test(mail.subject) && active.some((c) => c.invitations.some((i) => i.managerEmail.toLowerCase() === me));

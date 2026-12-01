@@ -69,7 +69,7 @@ describe('Gemini agent (free tier)', () => {
     const log = r.campaign!.agentLog!.map((s) => `${s.phase}: ${s.text}`).join('\n');
     expect(log).toMatch(/RESEARCH: Looked up policy "payment timing"/);
     expect(log).toMatch(/JUDGE: Agent: ACCEPT/);
-    expect(log).toMatch(/Agent wrote the email; post-check passed/);
+    expect(log).toMatch(/Agent wrote the email in [0-9.]+s; post-check passed/);
   });
 
   it('rejects a draft that breaks the fee rule, makes the agent rewrite, and keeps the deal within max', async () => {

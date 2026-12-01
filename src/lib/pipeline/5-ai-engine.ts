@@ -393,11 +393,17 @@ const GEMINI_TOOLS: GeminiFunction[] = [
   },
 ];
 
+const JUDGE_BUDGET_MS = 28_000;
+const WRITE_BUDGET_MS = 18_000;
+
 async function geminiJudge(reply: string, ctx: InvitationContext, trace: AgentTrace[]): Promise<AiClassification> {
   const contents: GeminiContent[] = [{ role: 'user', parts: [{ text: judgePrompt(reply, ctx) }] }];
   const notes: string[] = [];
+  const deadline = Date.now() + JUDGE_BUDGET_MS;
   for (let turn = 0; turn < 5; turn++) {
-    const out = await geminiGenerate({ system: JUDGE_SYSTEM, contents, functions: GEMINI_TOOLS });
+    const left = deadline - Date.now();
+    if (left < 2500) throw new Error('judging took too long');
+    const out = await geminiGenerate({ system: JUDGE_SYSTEM, contents, functions: GEMINI_TOOLS, timeoutMs: left });
     contents.push(out);
     const calls = out.parts.filter((p) => p.functionCall).map((p) => p.functionCall!);
     if (!calls.length) {
@@ -467,7 +473,9 @@ export async function classifyReply(reply: string, ctx: InvitationContext, trace
     return { ...rules, policyNotes: ruleNotes };
   }
   try {
+    const started = Date.now();
     const llm = await agentJudge(reply, ctx, trace);
+    llm.reasoning = `${llm.reasoning} [${((Date.now() - started) / 1000).toFixed(1)}s]`;
     if (rules.intent === 'OPT_OUT' || rules.intent === 'OUT_OF_SCOPE_TERMS') {
       trace.push({ phase: 'CHECK', text: `Safety net: rules detected ${rules.intent}, overriding agent's ${llm.intent}.` });
       return { ...rules, policyNotes: llm.policyNotes, reasoning: `${rules.reasoning} (safety net over agent: ${llm.intent})` };
@@ -541,18 +549,23 @@ export async function writeEmailBody(req: WriteRequest, trace: AgentTrace[] = []
   if (!aiEnabled()) return req.baseBody;
   if (aiProvider() === 'gemini') {
     const contents: GeminiContent[] = [{ role: 'user', parts: [{ text: writePrompt(req) }] }];
+    const started = Date.now();
+    const deadline = started + WRITE_BUDGET_MS;
     for (let attempt = 1; attempt <= 2; attempt++) {
+      const left = deadline - Date.now();
+      if (left < 3000) break;
       try {
-        const out = await geminiGenerate({ system: WRITER_SYSTEM, contents });
+        const out = await geminiGenerate({ system: WRITER_SYSTEM, contents, timeoutMs: left });
         const draft = geminiText(out);
         const problems = draftProblems(draft, req.targetFee, req.maxFee, req.baseBody);
         if (!problems.length) {
-          trace.push({ phase: 'ACT', text: `Agent wrote the email${attempt > 1 ? ' after one self-correction' : ''}; post-check passed.` });
+          trace.push({ phase: 'ACT', text: `Agent wrote the email${attempt > 1 ? ' after one self-correction' : ''} in ${((Date.now() - started) / 1000).toFixed(1)}s; post-check passed.` });
           return draft;
         }
         trace.push({ phase: 'CHECK', text: `Post-check rejected draft ${attempt}: ${problems.join(' ')}` });
         contents.push(out, { role: 'user', parts: [{ text: `Your draft failed Glowleaf's checks: ${problems.join(' ')} Rewrite the whole email fixing this.` }] });
-      } catch {
+      } catch (e) {
+        trace.push({ phase: 'CHECK', text: `Agent draft unavailable: ${(e as Error).message.slice(0, 80)}` });
         break;
       }
     }
