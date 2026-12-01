@@ -10,11 +10,25 @@ import Anthropic from '@anthropic-ai/sdk';
 import type { AiClassification, ReplyIntent } from '../types';
 import type { InvitationContext } from './3-context';
 import { answersForQuestions, lookupPolicy } from '../policy';
+import { geminiGenerate, geminiKey, geminiModel, geminiText, type GeminiContent, type GeminiFunction } from '../llm/gemini';
 
 export const AI_MODEL = 'claude-opus-5-5';
 
+/** Which model powers the agent: Claude if ANTHROPIC_API_KEY is set, else Gemini (free tier) if GEMINI_API_KEY is set. */
+export function aiProvider(): 'claude' | 'gemini' | null {
+  if (process.env.GLOWLEAF_DISABLE_AI === '1') return null;
+  if (process.env.ANTHROPIC_API_KEY) return 'claude';
+  if (geminiKey()) return 'gemini';
+  return null;
+}
+
 export function aiEnabled(): boolean {
-  return Boolean(process.env.ANTHROPIC_API_KEY) && process.env.GLOWLEAF_DISABLE_AI !== '1';
+  return aiProvider() !== null;
+}
+
+export function aiModelName(): string | null {
+  const p = aiProvider();
+  return p === 'claude' ? AI_MODEL : p === 'gemini' ? geminiModel() : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -312,11 +326,8 @@ function textOf(content: Anthropic.ContentBlock[]): string {
     .trim();
 }
 
-async function agentJudge(reply: string, ctx: InvitationContext, trace: AgentTrace[]): Promise<AiClassification> {
-  const messages: Anthropic.MessageParam[] = [
-    {
-      role: 'user',
-      content: `Campaign brief:
+function judgePrompt(reply: string, ctx: InvitationContext): string {
+  return `Campaign brief:
 - Campaign: ${ctx.brief.campaign}
 - Product: ${ctx.brief.product}
 - Deliverables: ${ctx.brief.deliverables}
@@ -330,9 +341,84 @@ ${ctx.threadHistory || '(none)'}
 
 <creator_reply>
 ${reply}
-</creator_reply>`,
+</creator_reply>`;
+}
+
+/** The lookup_policy tool, shared by both model providers. */
+function runPolicyTool(topic: string, notes: string[], trace: AgentTrace[]): string {
+  const hits = lookupPolicy(topic);
+  hits.forEach((h) => notes.includes(h.answer) || notes.push(h.answer));
+  trace.push({ phase: 'RESEARCH', text: `Looked up policy "${topic}" → ${hits.length ? hits.map((h) => h.topic).join(', ') : 'no policy found'}` });
+  return hits.length ? hits.map((h) => `[${h.topic}] ${h.answer}`).join('\n') : 'No policy on this topic. Do not promise anything; say the team will confirm.';
+}
+
+const INTENTS: ReplyIntent[] = ['ACCEPT', 'COUNTER_OFFER', 'OUT_OF_SCOPE_TERMS', 'DECLINE', 'OPT_OUT', 'UNCLEAR'];
+
+function toClassification(j: Record<string, unknown>, notes: string[]): AiClassification {
+  const intent = String(j.intent || '').toUpperCase() as ReplyIntent;
+  if (!INTENTS.includes(intent)) throw new Error(`invalid intent "${j.intent}"`);
+  const fee = j.proposedFee;
+  const n = fee === null || fee === undefined || fee === '' ? NaN : Math.round(Number(fee));
+  return {
+    intent,
+    proposedFee: Number.isFinite(n) && n > 0 ? n : null,
+    explicitFeeConfirmed: j.explicitFeeConfirmed === true || j.explicitFeeConfirmed === 'true',
+    outOfScopeDetails: typeof j.outOfScopeDetails === 'string' && j.outOfScopeDetails.trim() ? j.outOfScopeDetails : null,
+    reasoning: String(j.reasoning || ''),
+    source: 'llm',
+    policyNotes: notes,
+  };
+}
+
+const GEMINI_TOOLS: GeminiFunction[] = [
+  {
+    name: 'lookup_policy',
+    description: TOOLS[0].description!,
+    parameters: { type: 'OBJECT', properties: { topic: { type: 'STRING', description: 'The question or topic, in a few words.' } }, required: ['topic'] },
+  },
+  {
+    name: 'submit_judgement',
+    description: TOOLS[1].description!,
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        intent: { type: 'STRING', format: 'enum', enum: INTENTS },
+        proposedFee: { type: 'INTEGER', nullable: true, description: 'INR integer, or null if no figure.' },
+        explicitFeeConfirmed: { type: 'BOOLEAN' },
+        outOfScopeDetails: { type: 'STRING', nullable: true, description: 'Short description of out-of-scope asks, or null.' },
+        reasoning: { type: 'STRING', description: 'One sentence.' },
+      },
+      required: ['intent', 'explicitFeeConfirmed', 'reasoning'],
     },
-  ];
+  },
+];
+
+async function geminiJudge(reply: string, ctx: InvitationContext, trace: AgentTrace[]): Promise<AiClassification> {
+  const contents: GeminiContent[] = [{ role: 'user', parts: [{ text: judgePrompt(reply, ctx) }] }];
+  const notes: string[] = [];
+  for (let turn = 0; turn < 5; turn++) {
+    const out = await geminiGenerate({ system: JUDGE_SYSTEM, contents, functions: GEMINI_TOOLS });
+    contents.push(out);
+    const calls = out.parts.filter((p) => p.functionCall).map((p) => p.functionCall!);
+    if (!calls.length) {
+      contents.push({ role: 'user', parts: [{ text: 'Please call submit_judgement now.' }] });
+      continue;
+    }
+    const responses: GeminiContent = { role: 'user', parts: [] };
+    for (const call of calls) {
+      const args = call.args ?? {};
+      if (call.name === 'submit_judgement') return toClassification(args, notes);
+      const result = call.name === 'lookup_policy' ? runPolicyTool(String(args.topic ?? ''), notes, trace) : 'Unknown tool.';
+      responses.parts.push({ functionResponse: { name: call.name, response: { result } } });
+    }
+    contents.push(responses);
+  }
+  throw new Error('agent did not submit a judgement');
+}
+
+async function agentJudge(reply: string, ctx: InvitationContext, trace: AgentTrace[]): Promise<AiClassification> {
+  if (aiProvider() === 'gemini') return geminiJudge(reply, ctx, trace);
+  const messages: Anthropic.MessageParam[] = [{ role: 'user', content: judgePrompt(reply, ctx) }];
   const notes: string[] = [];
   for (let turn = 0; turn < 5; turn++) {
     const res = await getClient().messages.create({
@@ -354,32 +440,10 @@ ${reply}
     const results: Anthropic.ToolResultBlockParam[] = [];
     for (const u of uses) {
       if (u.name === 'lookup_policy') {
-        const topic = String((u.input as { topic?: string }).topic || '');
-        const hits = lookupPolicy(topic);
-        hits.forEach((h) => notes.includes(h.answer) || notes.push(h.answer));
-        trace.push({ phase: 'RESEARCH', text: `Looked up policy "${topic}" → ${hits.length ? hits.map((h) => h.topic).join(', ') : 'no policy found'}` });
-        results.push({
-          type: 'tool_result',
-          tool_use_id: u.id,
-          content: hits.length ? hits.map((h) => `[${h.topic}] ${h.answer}`).join('\n') : 'No policy on this topic. Do not promise anything; say the team will confirm.',
-        });
+        const content = runPolicyTool(String((u.input as { topic?: string }).topic || ''), notes, trace);
+        results.push({ type: 'tool_result', tool_use_id: u.id, content });
       } else if (u.name === 'submit_judgement') {
-        const j = u.input as {
-          intent: ReplyIntent;
-          proposedFee: number | null;
-          explicitFeeConfirmed: boolean;
-          outOfScopeDetails: string | null;
-          reasoning: string;
-        };
-        return {
-          intent: j.intent,
-          proposedFee: j.proposedFee === null || j.proposedFee === undefined ? null : Math.round(Number(j.proposedFee)),
-          explicitFeeConfirmed: Boolean(j.explicitFeeConfirmed),
-          outOfScopeDetails: j.outOfScopeDetails ?? null,
-          reasoning: j.reasoning,
-          source: 'llm',
-          policyNotes: notes,
-        };
+        return toClassification(u.input as Record<string, unknown>, notes);
       } else {
         results.push({ type: 'tool_result', tool_use_id: u.id, content: 'Unknown tool.', is_error: true });
       }
@@ -458,12 +522,8 @@ export interface WriteRequest {
   creatorName: string;
 }
 
-export async function writeEmailBody(req: WriteRequest, trace: AgentTrace[] = []): Promise<string> {
-  if (!aiEnabled()) return req.baseBody;
-  const messages: Anthropic.MessageParam[] = [
-    {
-      role: 'user',
-      content: `Write the email body Glowleaf sends next.
+function writePrompt(req: WriteRequest): string {
+  return `Write the email body Glowleaf sends next.
 
 What this email must do (decided by Glowleaf's rules, do not change it): ${req.purpose}
 
@@ -472,9 +532,34 @@ Facts email (every fact, date and ₹ amount here must survive exactly):
 ${req.baseBody}
 </facts>
 ${req.creatorMessage ? `\nThe creator's latest message, which you are replying to:\n<creator_message>\n${req.creatorMessage}\n</creator_message>\n` : ''}${req.policyNotes?.length ? `\nOfficial policy answers to use for the creator's questions:\n${req.policyNotes.map((n) => `- ${n}`).join('\n')}\n` : ''}
-Rules: plain text, warm and concise (under 170 words), no emoji, no markdown. Address ${req.creatorName.split(' ')[0]} by first name. Answer any questions the creator asked using only the policy answers above. Write amounts like ₹12000 (no commas). Do not add offers, amounts, terms or rights. End with the same sign-off as the facts email. Return only the email body.`,
-    },
-  ];
+Rules: plain text, warm and concise (under 170 words), no emoji, no markdown. Address ${req.creatorName.split(' ')[0]} by first name. Answer any questions the creator asked using only the policy answers above. Write amounts like ₹12000 (no commas). Do not add offers, amounts, terms or rights. End with the same sign-off as the facts email. Return only the email body.`;
+}
+
+const WRITER_SYSTEM = "You are Glowleaf's creator-partnership agent, writing short plain-text emails to Indian micro-creators on behalf of the brand.";
+
+export async function writeEmailBody(req: WriteRequest, trace: AgentTrace[] = []): Promise<string> {
+  if (!aiEnabled()) return req.baseBody;
+  if (aiProvider() === 'gemini') {
+    const contents: GeminiContent[] = [{ role: 'user', parts: [{ text: writePrompt(req) }] }];
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        const out = await geminiGenerate({ system: WRITER_SYSTEM, contents });
+        const draft = geminiText(out);
+        const problems = draftProblems(draft, req.targetFee, req.maxFee, req.baseBody);
+        if (!problems.length) {
+          trace.push({ phase: 'ACT', text: `Agent wrote the email${attempt > 1 ? ' after one self-correction' : ''}; post-check passed.` });
+          return draft;
+        }
+        trace.push({ phase: 'CHECK', text: `Post-check rejected draft ${attempt}: ${problems.join(' ')}` });
+        contents.push(out, { role: 'user', parts: [{ text: `Your draft failed Glowleaf's checks: ${problems.join(' ')} Rewrite the whole email fixing this.` }] });
+      } catch {
+        break;
+      }
+    }
+    trace.push({ phase: 'ACT', text: 'Used the rule-built template email (agent draft unavailable or failed checks).' });
+    return req.baseBody;
+  }
+  const messages: Anthropic.MessageParam[] = [{ role: 'user', content: writePrompt(req) }];
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
       const res = await getClient().messages.create({ model: AI_MODEL, max_tokens: 3000, output_config: { effort: 'low' }, messages });

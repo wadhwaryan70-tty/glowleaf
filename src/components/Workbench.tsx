@@ -27,7 +27,7 @@ const PRESETS: { label: string; text: (i: InvitationState) => string }[] = [
 
 interface SystemStatus {
   email: { mode: 'live' | 'simulated'; sender: string | null };
-  agent: { mode: 'claude' | 'rules'; model: string | null };
+  agent: { mode: 'claude' | 'gemini' | 'rules'; model: string | null };
   storage: 'redis' | 'file';
   replyTimeoutMinutes: number;
   lastAutopilot: { ranAt: string; routed: number; timeouts: number; newMails: number; ok: boolean; error?: string } | null;
@@ -303,8 +303,8 @@ export default function Workbench() {
           <StatusChip
             testid="status-agent"
             label="Agent"
-            value={sys ? (sys.agent.mode === 'claude' ? `Claude (${sys.agent.model})` : 'Rule engine (no API key)') : '…'}
-            good={sys?.agent.mode === 'claude'}
+            value={sys ? (sys.agent.mode === 'rules' ? 'Rule engine (no AI key)' : `${sys.agent.mode === 'claude' ? 'Claude' : 'Gemini'} (${sys.agent.model})`) : '…'}
+            good={sys?.agent.mode !== 'rules'}
           />
           <StatusChip testid="status-memory" label="Memory" value={sys ? (sys.storage === 'redis' ? 'Redis (durable)' : 'Server temp') : '…'} good={sys?.storage === 'redis'} />
           <StatusChip testid="status-timer" label="Reply timer" value={sys ? fmtMinutes(sys.replyTimeoutMinutes) : '…'} />
@@ -587,7 +587,7 @@ export default function Workbench() {
 
               {sel?.lastAiClassification && (
                 <div className="border border-hairline bg-canvas px-3 py-2 text-xs text-moss" data-testid="ai-classification">
-                  <span className="font-semibold text-ink">Last AI reading</span> ({sel.lastAiClassification.source === 'llm' ? 'Claude' : 'rule engine'}):{' '}
+                  <span className="font-semibold text-ink">Last AI reading</span> ({sel.lastAiClassification.source === 'llm' ? (sys?.agent.mode === 'gemini' ? 'Gemini' : 'Claude') : 'rule engine'}):{' '}
                   <span className="font-mono text-ink">{sel.lastAiClassification.intent}</span>
                   {sel.lastAiClassification.proposedFee !== null && <> · fee <span className="font-mono tnum">{inr(sel.lastAiClassification.proposedFee)}</span></>}
                   {' '}· fee confirmed: {sel.lastAiClassification.explicitFeeConfirmed ? 'yes' : 'no'} · {sel.lastAiClassification.reasoning}

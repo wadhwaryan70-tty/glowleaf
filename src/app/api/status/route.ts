@@ -1,4 +1,4 @@
-import { aiEnabled, AI_MODEL } from '@/lib/pipeline/5-ai-engine';
+import { aiProvider, aiModelName } from '@/lib/pipeline/5-ai-engine';
 import { mailConfigured, senderAddress } from '@/lib/mail/transport';
 import { storageMode, getMeta } from '@/lib/store';
 import { replyTimeoutMinutes } from '@/lib/autopilot';
@@ -17,7 +17,7 @@ export async function GET() {
   return Response.json({
     ok: true,
     email: { mode: mailConfigured() ? 'live' : 'simulated', sender: mailConfigured() ? senderAddress() : null },
-    agent: { mode: aiEnabled() ? 'claude' : 'rules', model: aiEnabled() ? AI_MODEL : null },
+    agent: { mode: aiProvider() ?? 'rules', model: aiModelName() },
     storage: storageMode(),
     replyTimeoutMinutes: replyTimeoutMinutes(),
     lastAutopilot,
